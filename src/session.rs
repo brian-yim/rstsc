@@ -10,10 +10,53 @@ use anyhow::Context as _;
 
 use crate::profile::Profile;
 
-/// Full framebuffer in egui colors, plus a dirty flag for the UI thread.
+/// Full framebuffer in egui colors. The UI copies only the dirty rectangle.
 pub struct SharedFrame {
-    inner: Mutex<FrameBuf>,
+    inner: Mutex<FrameInner>,
     dirty: AtomicBool,
+}
+
+struct FrameInner {
+    width: u16,
+    height: u16,
+    pixels: Vec<egui::Color32>,
+    /// Inclusive dirty box. `None` once the UI has copied it.
+    region: Option<DirtyRect>,
+}
+
+#[derive(Clone, Copy)]
+struct DirtyRect {
+    left: u16,
+    top: u16,
+    right: u16,
+    bottom: u16,
+}
+
+impl DirtyRect {
+    fn full(width: u16, height: u16) -> Self {
+        Self {
+            left: 0,
+            top: 0,
+            right: width.saturating_sub(1),
+            bottom: height.saturating_sub(1),
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    fn covers(self, width: u16, height: u16) -> bool {
+        self.left == 0
+            && self.top == 0
+            && u32::from(self.right) + 1 == u32::from(width)
+            && u32::from(self.bottom) + 1 == u32::from(height)
+    }
 }
 
 pub struct FrameBuf {
@@ -22,13 +65,27 @@ pub struct FrameBuf {
     pub pixels: Vec<egui::Color32>,
 }
 
+/// Pixels the UI should upload. `full` replaces the texture; otherwise the
+/// rectangle is blitted at `(x, y)`.
+pub struct FrameUpload {
+    pub width: u16,
+    pub height: u16,
+    pub full: bool,
+    pub x: usize,
+    pub y: usize,
+    pub region_width: usize,
+    pub region_height: usize,
+    pub pixels: Vec<egui::Color32>,
+}
+
 impl SharedFrame {
     fn new() -> Self {
         Self {
-            inner: Mutex::new(FrameBuf {
+            inner: Mutex::new(FrameInner {
                 width: 0,
                 height: 0,
                 pixels: Vec::new(),
+                region: None,
             }),
             dirty: AtomicBool::new(false),
         }
@@ -37,7 +94,8 @@ impl SharedFrame {
     fn blit(&self, update: ironrdp::client::rdp::DesktopUpdate) {
         let (buffer, width, height, region) = update.into_parts();
         let mut frame = self.inner.lock().expect("frame lock");
-        if frame.width != width.get() || frame.height != height.get() {
+        let resized = frame.width != width.get() || frame.height != height.get();
+        if resized {
             frame.width = width.get();
             frame.height = height.get();
             frame.pixels =
@@ -58,20 +116,58 @@ impl SharedFrame {
                 );
             }
         }
-        drop(frame);
+        let piece = DirtyRect {
+            left: region.left,
+            top: region.top,
+            right: region.right,
+            bottom: region.bottom,
+        };
+        // A resize leaves the rest of the buffer black; the UI has to upload
+        // that too, not just the rectangle that arrived.
+        frame.region = Some(if resized {
+            DirtyRect::full(frame.width, frame.height)
+        } else {
+            match frame.region {
+                Some(have) => have.union(piece),
+                None => piece,
+            }
+        });
         self.dirty.store(true, Ordering::Release);
     }
 
-    /// Returns a copy of the framebuffer if new pixels arrived since the last
-    /// call. The shared buffer is left intact: the engine keeps accumulating
-    /// region updates into it, so consecutive snapshots stay complete. (An
-    /// earlier `take`-based version reset the buffer, so every snapshot after
-    /// the first reallocated it black and the UI flickered between one freshly
-    /// painted region and a black field.)
-    pub fn snapshot_if_dirty(&self) -> Option<FrameBuf> {
+    /// Copies the dirty rectangle and clears it. The shared buffer stays: the
+    /// next update is a diff against it.
+    pub fn take_upload(&self) -> Option<FrameUpload> {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return None;
         }
+        let mut frame = self.inner.lock().expect("frame lock");
+        let rect = frame.region.take()?;
+        if frame.width == 0 || frame.height == 0 {
+            return None;
+        }
+        let stride = usize::from(frame.width);
+        let region_width = usize::from(rect.right - rect.left) + 1;
+        let region_height = usize::from(rect.bottom - rect.top) + 1;
+        let mut pixels = Vec::with_capacity(region_width * region_height);
+        for y in usize::from(rect.top)..=usize::from(rect.bottom) {
+            let start = y * stride + usize::from(rect.left);
+            pixels.extend_from_slice(&frame.pixels[start..start + region_width]);
+        }
+        Some(FrameUpload {
+            width: frame.width,
+            height: frame.height,
+            full: rect.covers(frame.width, frame.height),
+            x: usize::from(rect.left),
+            y: usize::from(rect.top),
+            region_width,
+            region_height,
+            pixels,
+        })
+    }
+
+    /// Full framebuffer copy for the `RDP_DUMP_FRAME` diagnostic.
+    pub fn copy_full(&self) -> Option<FrameBuf> {
         let frame = self.inner.lock().expect("frame lock");
         if frame.width == 0 || frame.height == 0 {
             return None;
@@ -201,86 +297,34 @@ pub fn start(profile: &Profile, ctx: egui::Context) -> anyhow::Result<SessionHan
                     .run_until(async move {
                         let runner = tokio::task::spawn_local(client.run());
                         while let Some(event) = output_rx.recv().await {
-                            use ironrdp::client::rdp::RdpOutputEvent as E;
-                            match event {
-                                E::DesktopUpdate(update) => {
-                                    frame_pump.blit(update);
-                                    ctx.request_repaint();
-                                }
-                                E::Image {
-                                    buffer,
-                                    width,
-                                    height,
-                                } => {
-                                    // Full snapshot fallback: blit as one region.
-                                    let full = ironrdp::pdu::geometry::InclusiveRectangle {
-                                        left: 0,
-                                        top: 0,
-                                        right: width.get().saturating_sub(1),
-                                        bottom: height.get().saturating_sub(1),
-                                    };
-                                    if let Some(update) = ironrdp::client::rdp::DesktopUpdate::new(
-                                        buffer, width, height, full,
-                                    ) {
-                                        frame_pump.blit(update);
-                                        ctx.request_repaint();
+                            let (mut stop, mut paint) =
+                                apply_output_event(event, &frame_pump, &event_tx);
+                            // AVC444 is two planes. Apply what is already queued, then
+                            // wake the UI once. Cap it so a saturated queue still paints.
+                            let mut drained = 1u8;
+                            while !stop && drained < 8 {
+                                let next = tokio::select! {
+                                    biased;
+                                    event = output_rx.recv() => Drain::Event(event),
+                                    _ = std::future::ready(()) => Drain::Idle,
+                                };
+                                match next {
+                                    Drain::Event(Some(event)) => {
+                                        drained += 1;
+                                        let (next_stop, next_paint) =
+                                            apply_output_event(event, &frame_pump, &event_tx);
+                                        stop |= next_stop;
+                                        paint |= next_paint;
                                     }
+                                    Drain::Event(None) => stop = true,
+                                    Drain::Idle => break,
                                 }
-                                E::Connected => {
-                                    let _ = event_tx.send(SessionEvent::Connected);
-                                    ctx.request_repaint();
-                                }
-                                E::LoginComplete => {
-                                    let _ = event_tx.send(SessionEvent::LoginComplete);
-                                }
-                                E::ConnectionFailure(error) => {
-                                    let message = anyhow_error_string(&error);
-                                    tracing::error!("connection failed: {message}");
-                                    let _ = event_tx.send(SessionEvent::Failed { error: message });
-                                    ctx.request_repaint();
-                                }
-                                E::Terminated(result) => {
-                                    let reason = match result {
-                                        Ok(reason) => format!("disconnected: {reason:?}"),
-                                        Err(error) => anyhow_error_string(&error),
-                                    };
-                                    tracing::warn!("session ended: {reason}");
-                                    let _ = event_tx.send(SessionEvent::Terminated { reason });
-                                    ctx.request_repaint();
-                                    break;
-                                }
-                                E::AutoReconnecting {
-                                    attempt,
-                                    maximum_attempts,
-                                    response,
-                                    ..
-                                } => {
-                                    let _ = response.send(
-                                        ironrdp::client::rdp::AutoReconnectDecision::Continue,
-                                    );
-                                    let _ = event_tx.send(SessionEvent::AutoReconnecting {
-                                        attempt,
-                                        maximum: maximum_attempts,
-                                    });
-                                }
-                                E::AutoReconnected => {
-                                    let _ = event_tx.send(SessionEvent::AutoReconnected);
-                                    ctx.request_repaint();
-                                }
-                                E::PostLogonDisplayRedraw => {
-                                    tracing::debug!("engine: post-logon display redraw");
-                                }
-                                E::MalformedBitmapDisplayRedraw => {
-                                    tracing::warn!("engine: malformed bitmap → full redraw");
-                                }
-                                E::DisplayResizeFallback(reason) => {
-                                    tracing::debug!("resize fallback: {reason:?}");
-                                    let _ = event_tx.send(SessionEvent::ResizeFallback { reason });
-                                }
-                                // Pointer, RAIL windowing, RDPEI state, redraw notices: pass through.
-                                other => {
-                                    let _ = event_tx.send(SessionEvent::Pointer(other));
-                                }
+                            }
+                            if paint {
+                                ctx.request_repaint();
+                            }
+                            if stop {
+                                break;
                             }
                         }
                         // Pump broke (session ended); make sure the engine task is joined.
@@ -297,6 +341,102 @@ pub fn start(profile: &Profile, ctx: egui::Context) -> anyhow::Result<SessionHan
         events: event_rx,
         _clipboard: clipboard,
     })
+}
+
+enum Drain {
+    Event(Option<ironrdp::client::rdp::RdpOutputEvent>),
+    Idle,
+}
+
+/// `(stop the pump, wake the UI)`.
+fn apply_output_event(
+    event: ironrdp::client::rdp::RdpOutputEvent,
+    frame: &SharedFrame,
+    event_tx: &std::sync::mpsc::Sender<SessionEvent>,
+) -> (bool, bool) {
+    use ironrdp::client::rdp::RdpOutputEvent as E;
+    match event {
+        E::DesktopUpdate(update) => {
+            frame.blit(update);
+            (false, true)
+        }
+        E::Image {
+            buffer,
+            width,
+            height,
+        } => {
+            let full = ironrdp::pdu::geometry::InclusiveRectangle {
+                left: 0,
+                top: 0,
+                right: width.get().saturating_sub(1),
+                bottom: height.get().saturating_sub(1),
+            };
+            if let Some(update) =
+                ironrdp::client::rdp::DesktopUpdate::new(buffer, width, height, full)
+            {
+                frame.blit(update);
+            }
+            (false, true)
+        }
+        E::Connected => {
+            let _ = event_tx.send(SessionEvent::Connected);
+            (false, true)
+        }
+        E::LoginComplete => {
+            let _ = event_tx.send(SessionEvent::LoginComplete);
+            (false, false)
+        }
+        E::ConnectionFailure(error) => {
+            let message = anyhow_error_string(&error);
+            tracing::error!("connection failed: {message}");
+            let _ = event_tx.send(SessionEvent::Failed { error: message });
+            (false, true)
+        }
+        E::Terminated(result) => {
+            let reason = match result {
+                Ok(reason) => format!("disconnected: {reason:?}"),
+                Err(error) => anyhow_error_string(&error),
+            };
+            tracing::warn!("session ended: {reason}");
+            let _ = event_tx.send(SessionEvent::Terminated { reason });
+            (true, true)
+        }
+        E::AutoReconnecting {
+            attempt,
+            maximum_attempts,
+            response,
+            ..
+        } => {
+            let _ = response.send(ironrdp::client::rdp::AutoReconnectDecision::Continue);
+            let _ = event_tx.send(SessionEvent::AutoReconnecting {
+                attempt,
+                maximum: maximum_attempts,
+            });
+            (false, false)
+        }
+        E::AutoReconnected => {
+            let _ = event_tx.send(SessionEvent::AutoReconnected);
+            (false, true)
+        }
+        E::PostLogonDisplayRedraw => {
+            tracing::debug!("engine: post-logon display redraw");
+            (false, false)
+        }
+        E::MalformedBitmapDisplayRedraw => {
+            tracing::warn!("engine: malformed bitmap → full redraw");
+            (false, false)
+        }
+        E::DisplayResizeFallback(reason) => {
+            tracing::debug!("resize fallback: {reason:?}");
+            let _ = event_tx.send(SessionEvent::ResizeFallback { reason });
+            (false, false)
+        }
+        // Pointer, RAIL windowing, RDPEI state, redraw notices: pass through.
+        other => {
+            let _ = event_tx.send(SessionEvent::Pointer(other));
+            (false, false)
+        }
+    }
 }
 
 fn anyhow_error_string(error: &(dyn std::error::Error + 'static)) -> String {
@@ -625,54 +765,70 @@ mod tests {
             egui::Color32::from_rgb(0x11, 0x22, 0x33)
         );
     }
-}
-#[test]
-fn snapshot_preserves_buffer() {
-    let frame = SharedFrame::new();
-    let (w, h) = (2u16, 2u16);
-    let full = ironrdp::pdu::geometry::InclusiveRectangle {
-        left: 0,
-        top: 0,
-        right: w - 1,
-        bottom: h - 1,
-    };
-    frame.blit(
-        ironrdp::client::rdp::DesktopUpdate::new(
-            vec![0x111111; 4],
-            w.try_into().unwrap(),
-            h.try_into().unwrap(),
-            full,
-        )
-        .unwrap(),
-    );
-    let first = frame.snapshot_if_dirty().unwrap();
-    assert_eq!(
-        first.pixels,
-        vec![egui::Color32::from_rgb(0x11, 0x11, 0x11); 4]
-    );
-    // No new updates → no snapshot, and the shared buffer must survive the
-    // previous snapshot (regression: `take` reset it to empty, so the next
-    // blit reallocated an all-black framebuffer → screen flicker).
-    assert!(frame.snapshot_if_dirty().is_none());
-    let patch = ironrdp::pdu::geometry::InclusiveRectangle {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    frame.blit(
-        ironrdp::client::rdp::DesktopUpdate::new(
-            vec![0xFFFFFF],
-            w.try_into().unwrap(),
-            h.try_into().unwrap(),
-            patch,
-        )
-        .unwrap(),
-    );
-    let second = frame.snapshot_if_dirty().unwrap();
-    assert_eq!(second.pixels.len(), 4);
-    assert_eq!(second.pixels[0], egui::Color32::from_rgb(0xFF, 0xFF, 0xFF));
-    assert_eq!(second.pixels[1], egui::Color32::from_rgb(0x11, 0x11, 0x11));
+
+    /// The upload copies the dirty box and leaves the shared buffer in place
+    /// (regression: `take` reset it, so the next blit reallocated black and
+    /// the UI flickered). Two regions before the UI reads become one box.
+    #[test]
+    fn upload_unions_dirty_rect_and_keeps_buffer() {
+        let frame = SharedFrame::new();
+        let (w, h) = (4u16, 4u16);
+        let full = ironrdp::pdu::geometry::InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: w - 1,
+            bottom: h - 1,
+        };
+        frame.blit(
+            ironrdp::client::rdp::DesktopUpdate::new(
+                vec![0x111111; 16],
+                w.try_into().unwrap(),
+                h.try_into().unwrap(),
+                full,
+            )
+            .unwrap(),
+        );
+        let first = frame.take_upload().unwrap();
+        assert!(first.full);
+        assert_eq!(first.pixels.len(), 16);
+        assert!(frame.take_upload().is_none());
+
+        let pixel = |x, y| ironrdp::pdu::geometry::InclusiveRectangle {
+            left: x,
+            top: y,
+            right: x,
+            bottom: y,
+        };
+        frame.blit(
+            ironrdp::client::rdp::DesktopUpdate::new(
+                vec![0xFFFFFF],
+                w.try_into().unwrap(),
+                h.try_into().unwrap(),
+                pixel(0, 0),
+            )
+            .unwrap(),
+        );
+        frame.blit(
+            ironrdp::client::rdp::DesktopUpdate::new(
+                vec![0xFFFFFF],
+                w.try_into().unwrap(),
+                h.try_into().unwrap(),
+                pixel(2, 1),
+            )
+            .unwrap(),
+        );
+        let second = frame.take_upload().unwrap();
+        assert!(!second.full);
+        assert_eq!((second.x, second.y), (0, 0));
+        assert_eq!((second.region_width, second.region_height), (3, 2));
+        assert_eq!(second.pixels[0], egui::Color32::from_rgb(0xFF, 0xFF, 0xFF));
+        assert_eq!(
+            second.pixels[1 * 3 + 2],
+            egui::Color32::from_rgb(0xFF, 0xFF, 0xFF)
+        );
+        let buf = frame.inner.lock().unwrap();
+        assert_eq!(buf.pixels[3], egui::Color32::from_rgb(0x11, 0x11, 0x11));
+    }
 }
 #[cfg(test)]
 mod monitor_tests {

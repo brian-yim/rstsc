@@ -1407,24 +1407,43 @@ impl SessionState {
             }
         }
 
-        if let Some(frame) = self.handle.frame.snapshot_if_dirty() {
-            if frame.width > 0 && frame.height > 0 {
+        if let Some(upload) = self.handle.frame.take_upload() {
+            if upload.region_width > 0 && upload.region_height > 0 {
                 if let Ok(dir) = std::env::var("RDP_DUMP_FRAME") {
-                    dump_frame(&dir, &frame);
+                    if let Some(frame) = self.handle.frame.copy_full() {
+                        dump_frame(&dir, &frame);
+                    }
                 }
-                let image = egui::ColorImage {
-                    size: [usize::from(frame.width), usize::from(frame.height)],
-                    source_size: egui::Vec2::new(f32::from(frame.width), f32::from(frame.height)),
-                    pixels: frame.pixels,
-                };
-                match self.texture.as_mut() {
-                    Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
-                    None => {
-                        self.texture = Some(ctx.load_texture(
-                            "rdp-frame",
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        ));
+                // Nearest keeps text sharp. Linear blends neighboring pixels
+                // whenever the surface is even one pixel off 1:1.
+                let filter = egui::TextureOptions::NEAREST;
+                let desktop = [usize::from(upload.width), usize::from(upload.height)];
+                if !upload.full
+                    && let Some(texture) = self.texture.as_mut()
+                    && texture.size() == desktop
+                {
+                    texture.set_partial(
+                        [upload.x, upload.y],
+                        color_image(upload.region_width, upload.region_height, upload.pixels),
+                        filter,
+                    );
+                } else {
+                    let image = if upload.full {
+                        color_image(upload.region_width, upload.region_height, upload.pixels)
+                    } else if let Some(frame) = self.handle.frame.copy_full() {
+                        color_image(
+                            usize::from(frame.width),
+                            usize::from(frame.height),
+                            frame.pixels,
+                        )
+                    } else {
+                        color_image(upload.region_width, upload.region_height, upload.pixels)
+                    };
+                    match self.texture.as_mut() {
+                        Some(texture) => texture.set(image, filter),
+                        None => {
+                            self.texture = Some(ctx.load_texture("rdp-frame", image, filter));
+                        }
                     }
                 }
             }
@@ -1965,6 +1984,14 @@ fn clamp_i16(value: f32) -> i16 {
     value
         .round()
         .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
+}
+
+fn color_image(width: usize, height: usize, pixels: Vec<egui::Color32>) -> egui::ColorImage {
+    egui::ColorImage {
+        size: [width, height],
+        source_size: egui::Vec2::new(width as f32, height as f32),
+        pixels,
+    }
 }
 
 /// Diagnostic: dump framebuffer as binary PPM (P6), throttled to ~1/s, keeping 5.
