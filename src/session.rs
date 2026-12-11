@@ -408,7 +408,9 @@ pub fn build_config(profile: &Profile) -> anyhow::Result<ironrdp::client::config
         .with_client_name(client_name())
         .with_client_dir("C:\\Windows\\System32\\mstscax.dll".to_owned())
         .with_platform(ironrdp::pdu::rdp::capability_sets::MajorPlatformType::UNIX)
-        .with_graphics_pipeline(false);
+        // Advertise EGFX and attach the bundled OpenH264 decoder. Without this the
+        // server is forced onto raw bitmaps, which stall the socket on scroll.
+        .with_h264_decoder(ironrdp::client::h264::H264DecoderFactory::platform_default());
 
     builder = builder.with_clipboard(if profile.clipboard {
         ironrdp::client::config::ClipboardType::Enable
