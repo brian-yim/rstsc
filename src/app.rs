@@ -77,6 +77,10 @@ struct SessionState {
     surface_rect: Option<egui::Rect>,
     /// Last known pointer position from events (wheel gating).
     last_pos: Option<egui::Pos2>,
+    /// Previous frame's connection bar, excluded from remote pointer input.
+    connection_bar_rect: Option<egui::Rect>,
+    /// Keep the connection bar visible in fullscreen.
+    connection_bar_pinned: bool,
     /// Discriminant of the cursor shape last pushed to the platform.
     applied_pointer: Option<std::mem::Discriminant<PointerView>>,
     /// Window area available for the surface this frame (drives desired resolution).
@@ -239,6 +243,8 @@ impl App {
                     mods: ModifierTracker::default(),
                     last_resize: None,
                     surface_rect: None,
+                    connection_bar_rect: None,
+                    connection_bar_pinned: false,
                     last_pos: None,
                     applied_pointer: None,
                     resize_retry_at: None,
@@ -294,7 +300,11 @@ impl App {
                 vault::MIN_PASSPHRASE_LEN
             );
         }
-        self.vault.unlock(passphrase)?;
+        if vault::Vault::exists() {
+            self.vault.unlock(passphrase)?;
+        } else {
+            self.vault.create(passphrase)?;
+        }
         let migrated = self.vault.migrate_plaintext(&mut self.profiles);
         if migrated > 0 {
             tracing::info!(profiles = migrated, "moved plaintext passwords into the vault");
@@ -465,24 +475,32 @@ impl eframe::App for App {
         }
         let mut vault_flow = None;
         if matches!(self.screen, Screen::Manager(_)) {
-            let available = ui.available_size();
-            ui.allocate_ui_with_layout(available, egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_min_size(available);
-                // Split the borrows: manager state, profile list, launch
-                // pipeline and vault are disjoint fields.
-                let Screen::Manager(m) = &mut self.screen else {
-                    unreachable!()
-                };
-                let Self {
-                    profiles,
-                    pending_launch,
-                    vault,
-                    eye_icons,
-                    ..
-                } = self;
-                let m = &mut **m;
-                vault_flow = App::draw_manager(vault, ui, m, profiles, pending_launch, eye_icons);
-            });
+            egui::Frame::default()
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    let available = ui.available_size();
+                    ui.allocate_ui_with_layout(
+                        available,
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_size(available);
+                            // Split the borrows: manager state, profile list, launch
+                            // pipeline and vault are disjoint fields.
+                            let Screen::Manager(m) = &mut self.screen else {
+                                unreachable!()
+                            };
+                            let Self {
+                                profiles,
+                                pending_launch,
+                                vault,
+                                eye_icons,
+                                ..
+                            } = self;
+                            let m = &mut **m;
+                            vault_flow = App::draw_manager(vault, ui, m, profiles, pending_launch, eye_icons);
+                        },
+                    );
+                });
             if let Some(VaultFlow::SignIn { creating }) = vault_flow {
                 self.screen = Screen::Lock(Box::new(LockState {
                     creating,
@@ -1318,7 +1336,7 @@ impl App {
         // the borrows. Both hand over to the lock screen; sign-out drops the
         // key and any decrypted data before it does.
         if vault_sign_in {
-            return Some(VaultFlow::SignIn { creating: false });
+            return Some(VaultFlow::SignIn { creating: !vault::Vault::exists() });
         }
         if vault_kill {
             vault.lock();
@@ -1592,6 +1610,7 @@ impl SessionState {
                     self.last_pos = Some(pos);
                     if let (Some(rect), false) = (surface, frame_size == (0, 0))
                         && rect.contains(pos)
+                        && !self.connection_bar_rect.is_some_and(|bar| bar.contains(pos))
                     {
                         ops.push(Self::move_op(pos, rect, frame_size, view));
                     }
@@ -1608,6 +1627,7 @@ impl SessionState {
                     }
                     if let Some(rect) = surface
                         && rect.contains(pos)
+                        && (!pressed || !self.connection_bar_rect.is_some_and(|bar| bar.contains(pos)))
                     {
                         let remote = match button {
                             egui::PointerButton::Primary => ironrdp::input::MouseButton::Left,
@@ -1637,7 +1657,7 @@ impl SessionState {
                     let over_surface = self
                         .last_pos
                         .zip(surface)
-                        .map(|(p, r)| r.contains(p))
+                        .map(|(p, r)| r.contains(p) && !self.connection_bar_rect.is_some_and(|bar| bar.contains(p)))
                         .unwrap_or(false);
                     if over_surface {
                         // RDP wheel unit = 1/120 detent; egui point ≈ 1/2.4 detent, line = 1 detent.
@@ -1819,17 +1839,23 @@ impl SessionState {
 
         // Floating connection bar: overlays the surface, doesn't affect layout.
         // Bar appears while the pointer is near the top edge (mstsc behavior).
-        let pointer_y = ctx.input(|i| i.pointer.latest_pos().map(|p| p.y).unwrap_or(f32::MAX));
-        let show_bar = !self.fullscreen || pointer_y < 48.0;
+        let pointer = ctx.input(|i| i.pointer.latest_pos());
+        let show_bar = !self.fullscreen || self.connection_bar_pinned
+            || pointer.is_some_and(|p| p.y < 64.0 || self.connection_bar_rect.is_some_and(|bar| bar.contains(p)));
+        self.connection_bar_rect = None;
+        let bar_width = (ui.max_rect().width() - 32.0).max(1.0).min(900.0);
         if show_bar {
-            egui::Area::new(egui::Id::unique("connbar"))
-                .anchor(egui::Align2::CENTER_TOP, [0.0, 0.0])
+            let response = egui::Area::new(egui::Id::unique("connbar"))
+                .pivot(egui::Align2::CENTER_TOP)
+                .default_pos(egui::pos2(ui.max_rect().center().x, 0.0))
+                .default_width(bar_width)
+                .movable(true)
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
                     egui::Frame::default()
                         .fill(crate::theme::BG_PANEL.gamma_multiply(0.93))
                         .stroke(egui::Stroke::new(1.0, crate::theme::STROKE))
-                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
                         .corner_radius(egui::CornerRadius {
                             nw: 0,
                             ne: 0,
@@ -1837,65 +1863,50 @@ impl SessionState {
                             se: 8,
                         })
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
+                            ui.set_max_width(bar_width);
+                            ui.horizontal_wrapped(|ui| {
                                 let (w, h) = self.handle.frame.inner_size();
                                 ui.label(
                                     egui::RichText::new(format!("{} — {w}×{h}", self.profile.name))
                                         .strong(),
-                                );
+                                ).on_hover_text("Drag the bar to reposition it");
                                 if let Some(note) = &self.note {
                                     ui.weak(note);
                                 }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button("Disconnect").clicked() {
-                                            disconnect = true;
+                                ui.separator();
+                                if ui.selectable_label(self.fit, "Fit").clicked() {
+                                    self.fit = !self.fit;
+                                }
+                                if ui.selectable_label(self.fullscreen, "Fullscreen").clicked() {
+                                    want_fullscreen = !want_fullscreen;
+                                }
+                                if self.profile.monitor_count > 1 {
+                                    if ui.selectable_label(self.viewed_monitor.is_none(), "All screens").clicked() {
+                                        self.viewed_monitor = None;
+                                    }
+                                    for index in 0..self.profile.monitor_count.min(4) {
+                                        let selected = self.viewed_monitor == Some(index);
+                                        if ui.selectable_label(selected, format!("Screen {}", index + 1)).clicked() {
+                                            self.viewed_monitor = Some(index);
                                         }
-                                        if ui.button("Ctrl+Alt+Del").clicked() {
-                                            self.send_ctrl_alt_del();
-                                        }
-                                        if ui
-                                            .selectable_label(self.fullscreen, "Fullscreen")
-                                            .clicked()
-                                        {
-                                            want_fullscreen = !want_fullscreen;
-                                        }
-                                        if ui.selectable_label(self.fit, "Fit").clicked() {
-                                            self.fit = !self.fit;
-                                        }
-                                        // Monitor picker: one tile per configured
-                                        // remote monitor plus "All". Only relevant
-                                        // when a multi-monitor layout exists.
-                                        if self.profile.monitor_count > 1 {
-                                            ui.separator();
-                                            if ui
-                                                .selectable_label(
-                                                    self.viewed_monitor.is_none(),
-                                                    "All screens",
-                                                )
-                                                .clicked()
-                                            {
-                                                self.viewed_monitor = None;
-                                            }
-                                            for index in 0..self.profile.monitor_count.min(4) {
-                                                let selected = self.viewed_monitor == Some(index);
-                                                if ui
-                                                    .selectable_label(
-                                                        selected,
-                                                        format!("Screen {}", index + 1),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.viewed_monitor = Some(index);
-                                                }
-                                            }
-                                        }
-                                    },
-                                );
+                                    }
+                                }
+                                if ui.button("Ctrl+Alt+Del").clicked() {
+                                    self.send_ctrl_alt_del();
+                                }
+                                if ui.button("Disconnect").clicked() {
+                                    disconnect = true;
+                                }
+                                if ui.selectable_label(self.connection_bar_pinned, "Pin")
+                                    .on_hover_text("Keep the bar visible in fullscreen")
+                                    .clicked()
+                                {
+                                    self.connection_bar_pinned = !self.connection_bar_pinned;
+                                }
                             });
                         });
                 });
+            self.connection_bar_rect = Some(response.response.rect);
         }
 
         if disconnect {
@@ -1950,6 +1961,7 @@ impl SessionState {
                 });
         }
     }
+
 
     fn send_ctrl_alt_del(&mut self) {
         use ironrdp::input::{Operation, Scancode};

@@ -30,6 +30,7 @@ const VERSION: u8 = 1;
 /// blob. A bare (unprefixed) key seals that profile's password only, the v1
 /// layout kept for compatibility.
 const PROFILE_KEY_PREFIX: &str = "profile/";
+const VAULT_CHECK: &str = "\0vault-check";
 
 /// Strips the [`PROFILE_KEY_PREFIX`] and returns the profile name.
 fn profile_key_name(key: &str) -> Option<&str> {
@@ -44,6 +45,9 @@ where
     let mut names = std::collections::BTreeSet::new();
     let mut profile_names = std::collections::BTreeSet::new();
     for key in keys {
+        if key == VAULT_CHECK {
+            continue;
+        }
         match profile_key_name(key) {
             Some(name) => {
                 profile_names.insert(name.to_owned());
@@ -209,6 +213,25 @@ impl Vault {
     /// True when the passphrase has been verified this session.
     pub fn is_unlocked(&self) -> bool {
         self.key.is_some()
+    }
+
+    /// Creates a vault with a verifier so an empty vault still checks its passphrase.
+    pub fn create(&mut self, passphrase: &str) -> anyhow::Result<()> {
+        if self.path.exists() {
+            anyhow::bail!("vault already exists");
+        }
+        let key = derive_key(passphrase, &self.salt)?;
+        let blob = seal(&key, b"rstsc vault")?;
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        self.lock_write(VaultFile {
+            version: VERSION,
+            kdf_salt: b64(&self.salt),
+            entries: std::collections::BTreeMap::from([(VAULT_CHECK.to_owned(), blob)]),
+        })?;
+        self.key = Some(key);
+        Ok(())
     }
 
     /// Validates the passphrase by checking its derived key against every
@@ -484,6 +507,21 @@ mod tests {
             std::env::temp_dir().join(format!("rstsc-vault-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
+    }
+
+    #[test]
+    fn created_empty_vault_persists_and_checks_passphrase() {
+        let path = unique_path("create");
+        let mut vault = Vault::load_with_path(&path).unwrap();
+        vault.create("correct horse battery").unwrap();
+        assert!(vault.stored_names().next().is_none());
+        assert!(vault.create("another passphrase").is_err());
+        drop(vault);
+        let mut reopened = Vault::load_with_path(&path).unwrap();
+        assert!(reopened.unlock("wrong passphrase").is_err());
+        reopened.unlock("correct horse battery").unwrap();
+        assert!(reopened.stored_names().next().is_none());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
